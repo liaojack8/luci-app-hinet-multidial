@@ -168,21 +168,22 @@ hmd_reconcile() {
 		u="$(printf '%s\n' "$desired" | awk -F'\t' -v k="$i" '$1==k{print $2; exit}')"
 		p="$(printf '%s\n' "$desired" | awk -F'\t' -v k="$i" '$1==k{print $3; exit}')"
 		local ifc="wanp$i" tbl=$((100 + i))
-		uci -q batch <<EOF
-set network.$ifc=interface
-set network.$ifc.proto=pppoe
-set network.$ifc.device=$HMD_WAN_DEV
-set network.$ifc.username=$u
-set network.$ifc.password=$p
-set network.$ifc.mtu=$HMD_MTU
-set network.$ifc.ipv6=0
-set network.$ifc.auto=0
-set network.$ifc.defaultroute=0
-set network.$ifc.peerdns=0
-set network.$ifc.keepalive=5 20
-set network.$ifc.ip4table=$tbl
-set network.$ifc.managed_by=$HMD_TAG
-EOF
+		# One argv per option, never `uci batch`: batch re-tokenizes its input,
+		# so a password containing spaces, quotes, '#' or ';' would be rejected
+		# or silently truncated. keepalive is left unset on purpose — netifd's
+		# ppp default ("5 1" with adaptive LCP echo) is what these sessions use.
+		uci -q set "network.$ifc=interface"
+		uci -q set "network.$ifc.proto=pppoe"
+		uci -q set "network.$ifc.device=$HMD_WAN_DEV"
+		uci -q set "network.$ifc.username=$u"
+		uci -q set "network.$ifc.password=$p"
+		uci -q set "network.$ifc.mtu=$HMD_MTU"
+		uci -q set "network.$ifc.ipv6=0"
+		uci -q set "network.$ifc.auto=0"
+		uci -q set "network.$ifc.defaultroute=0"
+		uci -q set "network.$ifc.peerdns=0"
+		uci -q set "network.$ifc.ip4table=$tbl"
+		uci -q set "network.$ifc.managed_by=$HMD_TAG"
 		uci -q del_list firewall."$zsid".network="$ifc"
 		uci -q add_list firewall."$zsid".network="$ifc"
 		logger -t hinet-multidial "reconcile: ensured $ifc (table $tbl)"
@@ -290,7 +291,35 @@ set firewall.fwd_wg_wanppp.dest='$HMD_ZONE_NAME'
 EOF
 }
 
+# wg<i> belongs to this app iff it is wg1..wg6, proto=wireguard, and either
+# carries our marker or (releases up to 1.5.2 did not tag it) uses the server
+# key this app generated for slot i. Anything else named wg<i> is the user's.
+hmd_wg_owned() {
+	local i="$1" key
+	case "$i" in [1-6]) ;; *) return 1 ;; esac
+	[ "$(uci -q get "network.wg$i")" = interface ] || return 1
+	[ "$(uci -q get "network.wg$i.proto")" = wireguard ] || return 1
+	[ "$(uci -q get "network.wg$i.managed_by")" = "$HMD_TAG" ] && return 0
+	key="$(uci -q get "hinet_multidial.wg$i.private_key")"
+	[ -n "$key" ] && [ "$key" = "$(uci -q get "network.wg$i.private_key")" ]
+}
+
+# Tag untagged pre-1.5.3 tunnels while their key still identifies them. Must run
+# before any key rotation (uci-defaults on install, and wg_genkeys).
+hmd_wg_claim_legacy() {
+	local i=1 changed=0
+	while [ "$i" -le "$HMD_MAX" ]; do
+		if hmd_wg_owned "$i" && [ "$(uci -q get "network.wg$i.managed_by")" != "$HMD_TAG" ]; then
+			uci -q set "network.wg$i.managed_by=$HMD_TAG"
+			changed=1
+		fi
+		i=$((i + 1))
+	done
+	[ "$changed" = 0 ] || uci -q commit network
+}
+
 # Create/update WireGuard interface wg<i> + its single client peer + firewall.
+# A foreign interface already named wg<i> is left untouched (slot skipped).
 hmd_wg_add() {
 	local i="$1" port subnet priv psk cpub
 	port="$(hmd_wg_port "$i")" || return 1
@@ -298,25 +327,29 @@ hmd_wg_add() {
 	priv="$(uci -q get hinet_multidial.wg$i.private_key)"
 	psk="$(uci -q get hinet_multidial.wg$i.psk)"
 	cpub="$(uci -q get hinet_multidial.wg$i.client_pub)"
-	[ -n "$priv" ] || return 0
+	[ -n "$priv" ] || return 1
+	if uci -q get "network.wg$i" >/dev/null && ! hmd_wg_owned "$i"; then
+		logger -t hinet-multidial "wg$i: network.wg$i is not managed by this app; tunnel $i skipped"
+		return 1
+	fi
 
-	uci -q delete network.wg$i
-	uci -q batch <<EOF
-set network.wg$i='interface'
-set network.wg$i.proto='wireguard'
-set network.wg$i.private_key='$priv'
-set network.wg$i.listen_port='$port'
-set network.wg$i.mtu='$HMD_WG_MTU'
-add_list network.wg$i.addresses='$subnet.1/24'
-EOF
-	# single client peer (recreate)
-	while uci -q delete network.@wireguard_wg$i[0]; do :; done
-	uci -q add network wireguard_wg$i >/dev/null
-	uci -q set network.@wireguard_wg$i[-1].description='client'
-	uci -q set network.@wireguard_wg$i[-1].public_key="$cpub"
-	uci -q set network.@wireguard_wg$i[-1].preshared_key="$psk"
-	uci -q add_list network.@wireguard_wg$i[-1].allowed_ips="$subnet.2/32"
-	uci -q set network.@wireguard_wg$i[-1].persistent_keepalive='25'
+	uci -q delete "network.wg$i"
+	uci -q set "network.wg$i=interface"
+	uci -q set "network.wg$i.proto=wireguard"
+	uci -q set "network.wg$i.private_key=$priv"
+	uci -q set "network.wg$i.listen_port=$port"
+	uci -q set "network.wg$i.mtu=$HMD_WG_MTU"
+	uci -q add_list "network.wg$i.addresses=$subnet.1/24"
+	uci -q set "network.wg$i.managed_by=$HMD_TAG"
+	# single client peer (recreate); peers of type wireguard_wg<i> attach to
+	# wg<i>, so any stray one must go before this app's interface exists.
+	while uci -q delete "network.@wireguard_wg$i[0]"; do :; done
+	uci -q add network "wireguard_wg$i" >/dev/null
+	uci -q set "network.@wireguard_wg$i[-1].description=client"
+	uci -q set "network.@wireguard_wg$i[-1].public_key=$cpub"
+	uci -q set "network.@wireguard_wg$i[-1].preshared_key=$psk"
+	uci -q add_list "network.@wireguard_wg$i[-1].allowed_ips=$subnet.2/32"
+	uci -q set "network.@wireguard_wg$i[-1].persistent_keepalive=25"
 
 	uci -q del_list firewall.zone_wg.network="wg$i"
 	uci -q add_list firewall.zone_wg.network="wg$i"
@@ -333,30 +366,35 @@ EOF
 	logger -t hinet-multidial "wg$i: ensured (udp $port, $subnet.1/24)"
 }
 
-# Remove WireGuard interface wg<i> + peer + firewall allow.
+# Remove this app's WireGuard interface wg<i> + peer + firewall allow. The
+# allow rule and zone membership are always ours; a foreign wg<i> and its
+# peers are never brought down or deleted.
 hmd_wg_del() {
 	local i="$1"
-	[ -d /sys/class/net/wg$i ] && ifdown "wg$i" >/dev/null 2>&1
-	while uci -q delete network.@wireguard_wg$i[0]; do :; done
-	uci -q delete network.wg$i
-	uci -q delete firewall.hmd_wgallow_$i
+	if hmd_wg_owned "$i"; then
+		[ -d /sys/class/net/wg$i ] && ifdown "wg$i" >/dev/null 2>&1
+		while uci -q delete "network.@wireguard_wg$i[0]"; do :; done
+		uci -q delete "network.wg$i"
+	fi
+	uci -q delete "firewall.hmd_wgallow_$i"
 	uci -q del_list firewall.zone_wg.network="wg$i"
 }
 
-# Reconcile WG tunnels to the given active session-index list.
+# Reconcile WG tunnels to the given active session-index list. Only tunnels
+# actually created get an fwmark; a skipped (foreign) wg<i> is never steered.
 hmd_wg_reconcile() {
-	local active="$1" i
+	local active="$1" i made=""
 	hmd_wg_ensure_zone
 	i=1
 	while [ "$i" -le "$HMD_MAX" ]; do
 		if printf '%s\n' $active | grep -qx "$i"; then
-			hmd_wg_add "$i"
+			hmd_wg_add "$i" && made="$made $i"
 		else
 			hmd_wg_del "$i"
 		fi
 		i=$((i + 1))
 	done
-	hmd_write_mark_nft "$active"
+	hmd_write_mark_nft "$made"
 }
 
 # Tear down every WG tunnel, the zone, and the mark chain.
@@ -450,19 +488,15 @@ hmd_hairpin_lan() {
 	' || return 1
 }
 
-# Existing releases did not tag WG interfaces. Match the paired managed PPPoE
-# and the stored server key as well as proto, rather than trusting wg* names.
+# Only owned tunnels paired with a managed PPPoE session, never any wg* name.
 hmd_hairpin_ports() {
-	local ifc i key actual port ports="" count
+	local ifc i port ports="" count
 	[ "$(uci -q get hinet_multidial.main.wg_enabled)" = 1 ] || return 0
 	count="$(hmd_count)"
 	for ifc in $(hmd_managed_ifaces); do
 		i="${ifc#wanp}"
 		[ "$i" -le "$count" ] || continue
-		[ "$(uci -q get network.wg$i.proto)" = wireguard ] || continue
-		key="$(uci -q get hinet_multidial.wg$i.private_key)"
-		actual="$(uci -q get network.wg$i.private_key)"
-		[ -n "$key" ] && [ "$key" = "$actual" ] || continue
+		hmd_wg_owned "$i" || continue
 		port="$(uci -q get network.wg$i.listen_port)"
 		case "$port" in ''|*[!0-9]*) continue ;; esac
 		[ "${#port}" -le 5 ] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || {
@@ -575,6 +609,59 @@ hmd_lan_cleanup() {
 		}
 	fi
 	return 0
+}
+
+# Echo the sid of the existing wanppp zone (never creates one).
+hmd_zone_find() {
+	local sid=""
+	config_load firewall
+	_zf() { local n; config_get n "$1" name; [ "$n" = "$HMD_ZONE_NAME" ] && sid="$1"; }
+	config_foreach _zf zone
+	echo "$sid"
+}
+
+# Package removal only: delete the sessions, tunnels, zones, rules and files
+# this app generated. Upgrades keep everything. /etc/config/hinet_multidial is
+# a (modified) opkg conffile and stays, so a reinstall reuses the same keys.
+# Never touches the user's WAN or any foreign wg<i>.
+hmd_app_cleanup() {
+	local ifc i zsid changed=0
+	[ "${PKG_UPGRADE:-0}" != 1 ] || return 0
+	zsid="$(hmd_zone_find)"
+	[ -z "$zsid" ] || changed=1
+	[ ! -f "$HMD_MARK_NFT" ] || changed=1
+	for ifc in $(hmd_managed_ifaces); do
+		ifdown "$ifc" >/dev/null 2>&1
+		uci -q delete "network.$ifc"
+		changed=1
+	done
+	i=1
+	while [ "$i" -le "$HMD_MAX" ]; do
+		hmd_wg_owned "$i" && changed=1
+		uci -q get "firewall.hmd_wgallow_$i" >/dev/null && changed=1
+		i=$((i + 1))
+	done
+	for i in zone_wg fwd_wg_lan fwd_wg_wanppp; do
+		uci -q get "firewall.$i" >/dev/null && changed=1
+	done
+	[ "$changed" = 1 ] || return 0
+	hmd_wg_teardown
+	[ -z "$zsid" ] || uci -q delete "firewall.$zsid"
+	uci -q commit network
+	uci -q commit firewall
+	logger -t hinet-multidial "package removal: managed sessions, tunnels and firewall rules deleted"
+	/etc/init.d/network reload && /etc/init.d/firewall reload || {
+		logger -t hinet-multidial "package removal: UCI cleaned but network/firewall reload failed"
+		return 1
+	}
+}
+
+# prerm entry point: LAN hairpin/rule first, then everything else.
+hmd_pkg_cleanup() {
+	local rc=0
+	hmd_lan_cleanup || rc=1
+	hmd_app_cleanup || rc=1
+	return "$rc"
 }
 
 # Emit a client .conf for tunnel i (Endpoint = wan0 IP:port).

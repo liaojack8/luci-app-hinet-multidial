@@ -43,6 +43,9 @@ It works on any provider that permits multi-session PPPoE.
   or LAN traffic.
 - Sessions live in a dedicated firewall zone (`wanppp`) with `input=DROP` and
   masquerading — they never expose management services on their public IPs.
+- WireGuard tunnels are tagged `managed_by=hinet-multidial` too. An interface you
+  created yourself that happens to be named `wg1..wg6` is never modified, brought
+  down, steered, or deleted; that tunnel slot is skipped and logged instead.
 
 ## Install
 
@@ -87,6 +90,9 @@ Open **Network → HiNet Multi-Dial**:
 3. **Save & Apply** — the `wanp<n>` interfaces are created and appear in the
    live table within a few seconds.
 4. Dial / stop sessions individually or all at once from the status table.
+   A manual **Dial all** starts immediately (still staggered by the delay between
+   sessions); the initial delay applies only to the automatic dial at boot.
+   Pressing it while a sequence is running restarts that sequence.
 
 ## WireGuard from LAN via the public endpoint
 
@@ -156,6 +162,22 @@ created manually. If v1.5.1 was previously fixed by hand, remove the old
 package-owned chain and named rule; there should be one `9000` rule and one
 `hmd_wg_hairpin` chain.
 
+### Upgrade notes from v1.5.2
+
+- Earlier packages did not declare `/etc/config/hinet_multidial` as an opkg
+  conffile, so an upgrade could replace your account, password and WireGuard
+  keys with the defaults. v1.5.3 declares it. Before upgrading **from** v1.5.2
+  or earlier, back it up (`cp /etc/config/hinet_multidial /root/`) and compare
+  afterwards; restore it and *Save & Apply* if it was reset.
+- Earlier releases wrote the PPPoE settings with an unquoted `uci batch`, so a
+  password (or account) containing spaces, `#`, `;`, or quotes was rejected or
+  silently truncated. After upgrading, press **Save & Apply** once to rewrite
+  the credentials. The never-applied `keepalive 5 20` was removed: sessions keep
+  netifd's default (`5 1` with adaptive LCP echo).
+- Tunnels created by earlier releases are claimed automatically on install when
+  their key still matches the key this package generated, so later removal and
+  key rotation keep working.
+
 ### Service stop and removal
 
 Stopping the service removes its generated hairpin rule; a later LAN event does
@@ -163,14 +185,21 @@ not recreate it until the service is started again. The UI's **Stop all** button
 only hangs up PPPoE sessions and does not stop the service or disable WireGuard.
 Turning off auto-dial likewise does not disable LAN hairpin.
 
-Package removal deletes only this package's generated hairpin and owned named
-LAN rule. An upgrade preserves the named rule and recreates hairpin on start.
+Package removal hangs up and deletes everything this package generated: the
+managed `wanp<n>` sessions, its `wg<n>` tunnels and their peers, the `wanppp`
+and `wg` firewall zones and forwardings, the per-tunnel WAN allow rules, the
+fwmark nftables file, the hairpin, and the owned named LAN rule. It never
+touches your WAN or a `wg<n>` interface it does not own.
+`/etc/config/hinet_multidial` is an opkg conffile: once you have changed it
+(and generated keys do change it), removal keeps it, so a reinstall followed by
+*Save & Apply* restores the same WireGuard keys and client configs.
+An upgrade preserves all of it and recreates hairpin on start.
 Manual copy-based installations do not run package removal hooks; use the shared
 cleanup before deleting the service/library:
 
 ```sh
 /etc/init.d/hinet-multidial stop
-( . /usr/share/hinet-multidial/lib.sh; PKG_UPGRADE=0; hmd_lan_cleanup )
+( . /usr/share/hinet-multidial/lib.sh; PKG_UPGRADE=0; hmd_pkg_cleanup )
 ```
 
 ### Verification
@@ -217,6 +246,7 @@ root/etc/init.d/hinet-multidial             procd service: staggered dial + reco
 root/etc/hotplug.d/iface/25-hinet-multidial per-session default route in its private table
 root/etc/hotplug.d/iface/26-hinet-multidial-lan LAN IPv4/device hairpin synchronization
 root/etc/uci-defaults/41-hinet-multidial-lan owned main-table suppression rule
+root/etc/uci-defaults/42-hinet-multidial-wg-owner claim WireGuard tunnels from ≤1.5.2
 root/usr/share/hinet-multidial/lib.sh       shared reconcile/dial engine
 root/usr/libexec/rpcd/luci.hinet-multidial  rpcd backend (status / dial / stop / apply)
 root/usr/share/rpcd/acl.d/…                  ACL grants

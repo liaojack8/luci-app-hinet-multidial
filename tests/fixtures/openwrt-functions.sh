@@ -7,20 +7,78 @@ mock_put() {
 	printf '%s\n' "$2" > "$MOCK_UCI/$1" || fail "cannot seed mock UCI"
 }
 
+# Tokenize one `uci batch` line the way libuci does: whitespace separates
+# arguments; '...' is literal; "..." and a bare backslash escape; an unquoted
+# '#' or ';' ends the command (the rest is a comment or another command).
+# One token per output line; an unterminated quote is a parse error (exit 2).
+MOCK_UCI_TOKENIZER='
+{
+	tok = ""; have = 0; q = ""; L = length($0)
+	for (i = 1; i <= L; i++) {
+		c = substr($0, i, 1)
+		if (q == "\047") { if (c == "\047") q = ""; else tok = tok c; continue }
+		if (q == "\"") {
+			if (c == "\\" && i < L) { i++; tok = tok substr($0, i, 1) }
+			else if (c == "\"") q = ""
+			else tok = tok c
+			continue
+		}
+		if (c == " " || c == "\t") { if (have) { print tok; tok = ""; have = 0 } continue }
+		if (c == "#" || c == ";") break
+		if (c == "\047" || c == "\"") { q = c; have = 1; continue }
+		if (c == "\\" && i < L) { i++; c = substr($0, i, 1) }
+		tok = tok c; have = 1
+	}
+	if (q != "") exit 2
+	if (have) print tok
+}'
+
+# Map "cfg.@type[n]" / "cfg.@type[n].opt" (n may be -1) to the stored
+# "cfg.section[.opt]" key. Anonymous sections sort in creation order.
+mock_resolve() {
+	local mock_key="$1" mock_cfg mock_rest mock_sel mock_opt mock_type mock_idx mock_path mock_sec mock_list="" mock_n=0
+	mock_cfg="${mock_key%%.*}"
+	mock_rest="${mock_key#*.}"
+	case "$mock_rest" in
+		@*\[*\]*) ;;
+		*) printf '%s\n' "$mock_key"; return 0 ;;
+	esac
+	mock_sel="${mock_rest%%]*}]"
+	mock_opt="${mock_rest#"$mock_sel"}"
+	mock_type="${mock_sel#@}"; mock_type="${mock_type%%\[*}"
+	mock_idx="${mock_sel#*\[}"; mock_idx="${mock_idx%]}"
+	for mock_path in "$MOCK_UCI/$mock_cfg".*; do
+		[ -f "$mock_path" ] || continue
+		mock_sec="${mock_path##*/}"; mock_sec="${mock_sec#"$mock_cfg."}"
+		case "$mock_sec" in *.*) continue ;; esac
+		[ "$(cat "$mock_path")" = "$mock_type" ] || continue
+		mock_list="$mock_list $mock_sec"; mock_n=$((mock_n + 1))
+	done
+	[ "$mock_n" -gt 0 ] || return 1
+	[ "$mock_idx" != -1 ] || mock_idx=$((mock_n - 1))
+	case "$mock_idx" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$mock_idx" -lt "$mock_n" ] || return 1
+	set -- $mock_list
+	shift "$mock_idx"
+	printf '%s.%s%s\n' "$mock_cfg" "$1" "$mock_opt"
+}
+
 uci() {
 	[ "${1-}" != -q ] || shift
-	local mock_op="${1-}" mock_arg="${2-}" mock_key mock_value mock_line mock_found
+	local mock_op="${1-}" mock_arg="${2-}" mock_key mock_value mock_line mock_found mock_tokens mock_argc mock_seq
 	case "$mock_op" in
 		get)
-			[ -f "$MOCK_UCI/$mock_arg" ] || return 1
-			cat "$MOCK_UCI/$mock_arg"
+			mock_key="$(mock_resolve "$mock_arg")" || return 1
+			[ -f "$MOCK_UCI/$mock_key" ] || return 1
+			cat "$MOCK_UCI/$mock_key"
 			;;
 		set|add_list|del_list)
+			# Like the real CLI, a direct argument is taken verbatim: no quote
+			# removal (only `uci batch` input is tokenized).
 			mock_key="${mock_arg%%=*}"
 			mock_value="${mock_arg#*=}"
-			case "$mock_value" in
-				\'*) mock_value="${mock_value#\'}"; mock_value="${mock_value%\'}" ;;
-			esac
+			case "$mock_arg" in *=*) ;; *) return 1 ;; esac
+			mock_key="$(mock_resolve "$mock_key")" || return 1
 			printf '%s %s\n' "$mock_op" "$mock_key" >> "$MOCK_UCI_WRITES"
 			case "$mock_op" in
 				set) mock_put "$mock_key" "$mock_value" ;;
@@ -31,7 +89,18 @@ uci() {
 				del_list) : ;; # No list mutation is needed by the tested lifecycle.
 			esac
 			;;
+		add)
+			[ -n "$mock_arg" ] && [ -n "${3-}" ] || return 1
+			mock_seq="$(cat "$MOCK_UCI.seq" 2>/dev/null || echo 0)"
+			mock_seq=$((mock_seq + 1))
+			printf '%s\n' "$mock_seq" > "$MOCK_UCI.seq"
+			mock_key="$(printf 'cfg%06d' "$mock_seq")"
+			mock_put "$mock_arg.$mock_key" "$3"
+			printf 'add %s %s\n' "$mock_arg" "$3" >> "$MOCK_UCI_WRITES"
+			printf '%s\n' "$mock_key"
+			;;
 		delete)
+			mock_arg="$(mock_resolve "$mock_arg")" || return 1
 			mock_found=0
 			for mock_key in "$MOCK_UCI/$mock_arg" "$MOCK_UCI/$mock_arg".*; do
 				[ -f "$mock_key" ] || continue
@@ -42,9 +111,23 @@ uci() {
 			printf 'delete %s\n' "$mock_arg" >> "$MOCK_UCI_WRITES"
 			;;
 		batch)
+			# As strict as libuci: a command with the wrong number of
+			# arguments is rejected. Production code runs batch with -q, which
+			# would hide that, so the mock fails the test instead.
 			while IFS= read -r mock_line || [ -n "$mock_line" ]; do
-				[ -n "$mock_line" ] || continue
-				uci "${mock_line%% *}" "${mock_line#* }" || return 1
+				mock_tokens="$(printf '%s\n' "$mock_line" | awk "$MOCK_UCI_TOKENIZER")" ||
+					fail "uci batch: unterminated quote"
+				[ -n "$mock_tokens" ] || continue
+				mock_argc="$(printf '%s\n' "$mock_tokens" | wc -l | tr -d ' ')"
+				mock_op="$(printf '%s\n' "$mock_tokens" | sed -n 1p)"
+				mock_arg="$(printf '%s\n' "$mock_tokens" | sed -n 2p)"
+				case "$mock_op" in
+					set|add_list|del_list|delete|commit) ;;
+					*) fail "uci batch: unsupported command $mock_op" ;;
+				esac
+				[ "$mock_argc" = 2 ] ||
+					fail "uci batch: $mock_op ${mock_arg%%=*} rejected (got $((mock_argc - 1)) arguments)"
+				uci "$mock_op" "$mock_arg" || return 1
 			done
 			;;
 		commit)
