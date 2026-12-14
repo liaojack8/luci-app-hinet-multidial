@@ -143,6 +143,16 @@ method_apply() {
 	json_dump
 }
 
+# A tunnel index is a plain decimal 1..HMD_MAX (no leading zeros or signs).
+_valid_index() {
+	case "$1" in [1-9]) [ "$1" -le "$HMD_MAX" ] ;; *) return 1 ;; esac
+}
+
+# A WireGuard key/PSK: 32 bytes as base64 = 43 chars + '='.
+_valid_wg_key() {
+	printf '%s' "$1" | grep -qxE '[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]='
+}
+
 # Read {"index":N} from stdin.
 _read_index() {
 	local input idx=""
@@ -194,7 +204,7 @@ method_wg_config() {
 	local idx conf qr
 	idx=$(_read_index)
 	json_init
-	case "$idx" in ''|*[!0-9]*) json_add_boolean ok 0; json_add_string error "bad index"; json_dump; return ;; esac
+	_valid_index "$idx" || { json_add_boolean ok 0; json_add_string error "bad index"; json_dump; return; }
 	conf="$(hmd_wg_client_conf "$idx" 2>/dev/null)"
 	if [ -z "$conf" ]; then
 		json_add_boolean ok 0
@@ -218,7 +228,10 @@ method_wg_set_psk() {
 	json_get_var idx index 2>/dev/null
 	json_get_var psk psk 2>/dev/null
 	json_init
-	case "$idx" in ''|*[!0-9]*) json_add_boolean ok 0; json_dump; return ;; esac
+	_valid_index "$idx" || { json_add_boolean ok 0; json_add_string error "bad index"; json_dump; return; }
+	if [ -n "$psk" ] && ! _valid_wg_key "$psk"; then
+		json_add_boolean ok 0; json_add_string error "PSK must be a base64 WireGuard key (wg genpsk)"; json_dump; return
+	fi
 	hmd_wg_ensure_keys
 	[ -n "$psk" ] || psk="$(wg genpsk)"
 	uci -q set hinet_multidial.wg$idx.psk="$psk"
@@ -242,7 +255,12 @@ method_wg_genkeys() {
 		uci -q set hinet_multidial.wg$i.client_pub="$cpub"
 		[ -n "$(uci -q get hinet_multidial.wg$i.psk)" ] || uci -q set hinet_multidial.wg$i.psk="$(wg genpsk)"
 	}
-	if printf '%s' "$idx" | grep -qE '^[0-9]+$'; then
+	if [ -n "$idx" ] && ! _valid_index "$idx"; then
+		json_init; json_add_boolean ok 0; json_add_string error "bad index"; json_dump; return
+	fi
+	# Tag untagged pre-1.5.3 tunnels while the old key still identifies them.
+	hmd_wg_claim_legacy
+	if [ -n "$idx" ]; then
 		_regen "$idx"
 	else
 		i=1; while [ "$i" -le "$HMD_MAX" ]; do _regen "$i"; i=$((i + 1)); done
