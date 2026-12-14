@@ -1,0 +1,8 @@
+#!/bin/sh
+# Releases up to 1.5.2 did not tag wg1..wg6. Tag the ones whose server key is
+# the key this app generated, before any key rotation can make them unknowable.
+[ -z "$IPKG_INSTROOT" ] || exit 0
+. /usr/share/hinet-multidial/lib.sh
+
+hmd_wg_claim_legacy
+exit 0

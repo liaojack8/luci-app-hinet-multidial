@@ -1,9 +1,9 @@
 #!/bin/sh /etc/rc.common
 #
-# hinet-multidial — staggered PPPoE multi-dial controller for DePINLabs MAX60.
+# hinet-multidial — staggered PPPoE multi-dial controller.
 #
-# The physical WAN (eth1, proto=dhcp) is the SSH lifeline and is NEVER touched by
-# this service — only proto=pppoe interfaces tagged managed_by=hinet-multidial are
+# The user's own WAN (whatever its protocol, even PPPoE) is NEVER touched by this
+# service — only wanp1..wanp6 with proto=pppoe AND managed_by=hinet-multidial are
 # managed. Shared engine: /usr/share/hinet-multidial/lib.sh
 #
 # procd is used ONLY to auto-reconcile: whenever /etc/config/hinet_multidial is
@@ -17,7 +17,7 @@ START=25
 STOP=89
 EXTRA_COMMANDS="reconcile dial_all stop_all dial_one stop_one hairpin"
 EXTRA_HELP="	reconcile        Sync wanp interfaces to the configured count, reload
-	dial_all         Dial every session (staggered)
+	dial_all         Dial every session now (staggered; restarts a running sequence)
 	stop_all         Hang up every session
 	dial_one <ifc>   Dial a single session (e.g. wanp2)
 	stop_one <ifc>   Hang up a single session
@@ -27,10 +27,30 @@ PIDFILE=/var/run/hinet-multidial.pid
 
 . /usr/share/hinet-multidial/lib.sh
 
+# Echo the PID of a still-running stagger worker. The cmdline check means a
+# stale PID file can never make us signal an unrelated, reused PID.
+_worker_pid() {
+	local pid=""
+	[ -f "$PIDFILE" ] || return 1
+	read -r pid < "$PIDFILE"
+	case "$pid" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$pid" != "$$" ] || return 1
+	grep -q hinet-multidial "/proc/$pid/cmdline" 2>/dev/null || return 1
+	echo "$pid"
+}
+
+_stop_worker() {
+	local pid
+	pid="$(_worker_pid)" && kill "$pid" 2>/dev/null
+	rm -f "$PIDFILE"
+}
+
 # The detached worker: wait boot_delay, then ifup each session dial_delay apart.
 _stagger_worker() {
 	local boot_delay="$1" dial_delay="$2"
-	local first=1 ifc
+	local first=1 ifc self
+	# $PPID of an exec'ed child is this subshell (ash has no $BASHPID).
+	self="$(exec sh -c 'echo $PPID')"
 
 	logger -t hinet-multidial "staggered dial starting (boot_delay=${boot_delay}s, dial_delay=${dial_delay}s)"
 	[ "${boot_delay:-0}" -gt 0 ] 2>/dev/null && sleep "$boot_delay"
@@ -44,7 +64,8 @@ _stagger_worker() {
 	done
 
 	logger -t hinet-multidial "staggered dial complete"
-	rm -f "$PIDFILE"
+	# A newer dial_all may already own the PID file; only remove our own.
+	[ "$(cat "$PIDFILE" 2>/dev/null)" != "$self" ] || rm -f "$PIDFILE"
 }
 
 # ---- procd lifecycle -------------------------------------------------------
@@ -66,7 +87,7 @@ start_service() {
 	config_load hinet_multidial
 	config_get_bool enabled main enabled 0
 	if [ "$enabled" = "1" ]; then
-		dial_all
+		dial_all boot
 	else
 		logger -t hinet-multidial "disabled: PPPoE sessions will not auto-dial at boot"
 	fi
@@ -96,23 +117,23 @@ reconcile() { hmd_reconcile; }
 # Also called by LAN hotplug. Never rebuild interfaces or reload network here.
 hairpin() { hmd_hairpin_sync reload "${1:-}"; }
 
+# boot_delay only applies at service start ("dial_all boot"); a manual dial
+# starts at once. A sequence already running is replaced, never duplicated.
 dial_all() {
-	local boot_delay dial_delay
+	local boot_delay=0 dial_delay
 	config_load hinet_multidial
-	config_get boot_delay main boot_delay 5
+	[ "${1:-}" != boot ] || config_get boot_delay main boot_delay 5
 	config_get dial_delay main dial_delay 3
 	hmd_autostart_off
+	_stop_worker
 	_stagger_worker "$boot_delay" "$dial_delay" >/dev/null 2>&1 &
 	echo $! > "$PIDFILE"
-	logger -t hinet-multidial "dial sequence launched (pid $(cat "$PIDFILE"))"
+	logger -t hinet-multidial "dial sequence launched (pid $!)"
 }
 
 stop_all() {
 	local ifc
-	if [ -f "$PIDFILE" ]; then
-		kill "$(cat "$PIDFILE")" 2>/dev/null
-		rm -f "$PIDFILE"
-	fi
+	_stop_worker
 	for ifc in $(hmd_managed_ifaces); do
 		logger -t hinet-multidial "hanging up $ifc"
 		ifdown "$ifc"
