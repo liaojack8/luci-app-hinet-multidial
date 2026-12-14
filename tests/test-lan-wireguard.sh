@@ -81,6 +81,8 @@ stage_script "$SOURCE_ROOT/usr/share/hinet-multidial/lib.sh" "$TEST_LIB"
 stage_script "$SOURCE_ROOT/etc/init.d/hinet-multidial" "$TEST_INIT"
 stage_script "$SOURCE_ROOT/etc/hotplug.d/iface/26-hinet-multidial-lan" "$TEST_HOTPLUG"
 stage_script "$SOURCE_ROOT/etc/uci-defaults/41-hinet-multidial-lan" "$TEST_DEFAULTS"
+TEST_WG_DEFAULTS="$TEST_TMP/wg-defaults.sh"
+stage_script "$SOURCE_ROOT/etc/uci-defaults/42-hinet-multidial-wg-owner" "$TEST_WG_DEFAULTS"
 
 setup_case() {
 	TEST_CASE_ROOT="$TEST_TMP/$1"
@@ -102,6 +104,7 @@ setup_case() {
 	PKG_UPGRADE=0 IPKG_INSTROOT=""
 	. "$TEST_LIB"
 	. "$TEST_INIT"
+	HMD_MARK_NFT="$TEST_CASE_ROOT/nftables.d/25-hinet-mark.nft"
 	# Most sync tests replace LAN discovery with a deterministic runtime state.
 	# A separate test below exercises the real validation and mocked network.sh.
 	hmd_hairpin_lan() {
@@ -698,7 +701,264 @@ case_defaults_idempotence() {
 	assert_lines 0 "$MOCK_UCI_WRITES" "offline defaults must not alter running host config"
 }
 
-CASES='disabled_empty one_slot six_ports_sorted invalid_ports ownership_and_count lan_changes_noop runtime_missing gate_and_down empty_clears_previous defer_apply reload_failure foreign_file rule_install rule_conflict upgrade_remove cleanup_reload_failure init_hotplug hotplug_filters dial_never_wan lan_validation port_base_abort lock_and_trap gate_closes_during_sync defaults_idempotence'
+# ---- v1.5.3: uci quoting, WireGuard ownership, removal, dial worker --------
+
+# The mock itself must be as strict as libuci, or the reconcile tests below
+# would pass against the very bug they guard.
+case_uci_batch_mock_strict() {
+	( printf 'set network.x.keepalive=5 20\n' | uci batch ) 2>/dev/null &&
+		fail "mock accepted a multi-argument set"
+	rm -f "$TEST_CASE_ROOT/.failed"
+	printf '%s\n' \
+		'set network.x.a=abc#def' \
+		"set network.x.b='quoted value' # comment" \
+		'set "network.x.c=two words"' | uci batch || fail "valid batch"
+	assert_eq abc "$(uci get network.x.a)" "unquoted # must truncate like libuci"
+	assert_eq 'quoted value' "$(uci get network.x.b)"
+	assert_eq 'two words' "$(uci get network.x.c)"
+	uci set "network.x.d='kept'"
+	assert_eq "'kept'" "$(uci get network.x.d)" "direct set must be verbatim"
+}
+
+seed_keys() {
+	local i=1
+	while [ "$i" -le 6 ]; do
+		mock_put "hinet_multidial.wg$i" wg
+		mock_put "hinet_multidial.wg$i.private_key" "synthetic-private-$i"
+		mock_put "hinet_multidial.wg$i.psk" "synthetic-psk-$i"
+		mock_put "hinet_multidial.wg$i.client_pub" "synthetic-client-pub-$i"
+		i=$((i + 1))
+	done
+}
+
+run_reconcile() {
+	setsid() { printf 'setsid\n' >> "$MOCK_OPS"; }
+	hmd_reconcile > "$TEST_CASE_ROOT/reconcile-output" 2>&1 || fail "reconcile failed"
+	wait
+	assert_contains "$TEST_CASE_ROOT/reconcile-output" OK:
+}
+
+count_peers() {
+	local n=0 f
+	for f in "$MOCK_UCI"/network.*; do
+		[ -f "$f" ] || continue
+		case "${f##*/}" in network.*.*) continue ;; esac
+		[ "$(cat "$f")" = "$1" ] && n=$((n + 1))
+	done
+	echo "$n"
+}
+
+case_reconcile_password_quoting() {
+	local pass='p@ss word#1;x'"'"'y"z\ end' i
+	mock_put hinet_multidial.main.wg_enabled 0
+	mock_put hinet_multidial.main.count 2
+	mock_put hinet_multidial.main.username 'hn 123#4'
+	mock_put hinet_multidial.main.password "$pass"
+	run_reconcile
+	for i in 1 2; do
+		assert_eq "$pass" "$(uci get network.wanp$i.password)" "password must be stored byte-for-byte"
+		assert_eq 'hn 123#4@hinet.net' "$(uci get network.wanp$i.username)"
+		assert_eq hinet-multidial "$(uci get network.wanp$i.managed_by)"
+		assert_eq pppoe "$(uci get network.wanp$i.proto)"
+		assert_eq "$((100 + i))" "$(uci get network.wanp$i.ip4table)"
+		assert_eq 0 "$(uci get network.wanp$i.auto)"
+		assert_absent "$MOCK_UCI/network.wanp$i.keepalive" "keepalive must use netifd's default"
+	done
+	assert_ops 1 setsid
+	assert_not_contains "$MOCK_UCI_WRITES" 'p@ss' "mutation log must not contain secrets"
+	assert_no_wan_changes
+}
+
+case_reconcile_wg_ownership() {
+	local peer
+	seed_keys
+	mock_put hinet_multidial.main.count 2
+	# wg1: pre-1.5.3 (untagged) tunnel of ours, with a stale peer.
+	seed_slot 1 51821
+	uci add network wireguard_wg1 >/dev/null
+	# wg2: the user's own interface that merely shares the name.
+	mock_put network.wg2 interface
+	mock_put network.wg2.proto wireguard
+	mock_put network.wg2.private_key synthetic-user-key
+	mock_put network.wg2.listen_port 40000
+	peer="$(uci add network wireguard_wg2)"
+	mock_put "network.$peer.public_key" synthetic-user-peer
+	# wg3: ours but no longer desired; wg4: foreign and not desired.
+	seed_slot 3 51823
+	mock_put network.wg4 interface
+	mock_put network.wg4.proto wireguard
+	mock_put network.wg4.private_key synthetic-user-key-4
+	reset_observations
+	run_reconcile
+	assert_eq hinet-multidial "$(uci get network.wg1.managed_by)" "legacy tunnel must be claimed"
+	assert_eq synthetic-private-1 "$(uci get network.wg1.private_key)"
+	assert_eq 1 "$(count_peers wireguard_wg1)" "exactly one wg1 peer"
+	assert_eq synthetic-client-pub-1 "$(uci get 'network.@wireguard_wg1[0].public_key')"
+	assert_eq 25 "$(uci get 'network.@wireguard_wg1[0].persistent_keepalive')"
+	# The foreign wg2 and its peer are untouched and never steered.
+	assert_eq synthetic-user-key "$(uci get network.wg2.private_key)"
+	assert_absent "$MOCK_UCI/network.wg2.managed_by"
+	assert_eq synthetic-user-peer "$(uci get 'network.@wireguard_wg2[0].public_key')"
+	assert_contains "$HMD_MARK_NFT" 'iifname "wg1"'
+	assert_not_contains "$HMD_MARK_NFT" 'iifname "wg2"' "foreign wg2 must not be steered"
+	assert_absent "$MOCK_UCI/firewall.hmd_wgallow_2" "no WAN allow for a skipped slot"
+	assert_eq 51821 "$(hmd_hairpin_ports)" "hairpin only for owned tunnels"
+	# Undesired: ours deleted, foreign kept.
+	assert_absent "$MOCK_UCI/network.wg3"
+	assert_eq 0 "$(count_peers wireguard_wg3)"
+	assert_eq synthetic-user-key-4 "$(uci get network.wg4.private_key)"
+	if grep -E '^(set|delete|add_list) network\.wg[24](\.|$)' "$MOCK_UCI_WRITES" >/dev/null; then
+		fail "reconcile modified a foreign WireGuard interface"
+	fi
+	assert_not_contains "$MOCK_UCI_WRITES" synthetic- "mutation log must not contain key material"
+	assert_no_wan_changes
+}
+
+case_claim_legacy() {
+	seed_keys
+	seed_slot 1; seed_slot 2
+	mock_put network.wg2.private_key synthetic-user-key
+	mock_put network.wg5 interface
+	mock_put network.wg5.proto wireguard
+	mock_put network.wg5.managed_by hinet-multidial
+	mock_put network.wg5.private_key rotated-already
+	reset_observations
+	( . "$TEST_WG_DEFAULTS" ) || fail "wg-owner uci-defaults"
+	assert_eq hinet-multidial "$(uci get network.wg1.managed_by)"
+	assert_absent "$MOCK_UCI/network.wg2.managed_by" "key mismatch must stay foreign"
+	assert_contains "$MOCK_UCI_WRITES" 'commit network'
+	reset_observations
+	( . "$TEST_WG_DEFAULTS" ) || fail "repeated wg-owner uci-defaults"
+	assert_lines 0 "$MOCK_UCI_WRITES" "claim must be idempotent"
+	# A tagged tunnel stays ours after its key was rotated.
+	hmd_wg_owned 5 || fail "tagged tunnel lost ownership after key rotation"
+	expect_failure hmd_wg_owned 2
+	expect_failure hmd_wg_owned 7
+	reset_observations
+	IPKG_INSTROOT="$TEST_CASE_ROOT/offline-root"
+	uci delete network.wg1.managed_by
+	reset_observations
+	( . "$TEST_WG_DEFAULTS" ) || fail "offline wg-owner uci-defaults"
+	assert_lines 0 "$MOCK_UCI_WRITES" "offline image must not alter running config"
+}
+
+seed_installed() {
+	seed_keys
+	mock_put hinet_multidial.main.count 2
+	seed_slot 1; seed_slot 2 51822
+	mock_put network.wg1.managed_by hinet-multidial
+	uci add network wireguard_wg1 >/dev/null
+	uci add network wireguard_wg2 >/dev/null
+	mock_put network.wg3 interface
+	mock_put network.wg3.proto wireguard
+	mock_put network.wg3.private_key synthetic-user-key
+	uci add network wireguard_wg3 >/dev/null
+	mock_put firewall.zone_wanppp zone
+	mock_put firewall.zone_wanppp.name wanppp
+	mock_put firewall.user_lan zone
+	mock_put firewall.user_lan.name lan
+	mock_put firewall.zone_wg zone
+	mock_put firewall.zone_wg.name wg
+	mock_put firewall.fwd_wg_lan forwarding
+	mock_put firewall.fwd_wg_wanppp forwarding
+	mock_put firewall.hmd_wgallow_1 rule
+	mock_put firewall.hmd_wgallow_2 rule
+	printf 'chain hmd_mark_prerouting {}\n' > "$HMD_MARK_NFT"
+	hmd_lan_rule_install || fail "seed LAN rule"
+	hmd_hairpin_sync || fail "seed hairpin"
+}
+
+case_pkg_cleanup() {
+	local k
+	seed_installed
+	reset_observations
+	PKG_UPGRADE=1
+	hmd_pkg_cleanup || fail "upgrade cleanup"
+	assert_lines 0 "$MOCK_UCI_WRITES" "upgrade must keep every UCI section"
+	assert_file "$HMD_MARK_NFT"
+	assert_file "$MOCK_UCI/network.wanp1"
+	assert_lines 0 "$MOCK_INTERFACES"
+	printf 'active\n' > "$HMD_HAIRPIN_ACTIVE"
+	hmd_hairpin_sync || fail "restore hairpin after upgrade"
+	reset_observations
+	PKG_UPGRADE=0
+	hmd_pkg_cleanup || fail "removal cleanup"
+	for k in network.wanp1 network.wanp2 network.wg1 network.wg2 network.hmd_lan_main \
+		firewall.zone_wanppp firewall.zone_wg firewall.fwd_wg_lan firewall.fwd_wg_wanppp \
+		firewall.hmd_wgallow_1 firewall.hmd_wgallow_2; do
+		assert_absent "$MOCK_UCI/$k" "removal left $k behind"
+	done
+	assert_eq 0 "$(count_peers wireguard_wg1)" "owned wg1 peer must be removed"
+	assert_eq 0 "$(count_peers wireguard_wg2)" "owned wg2 peer must be removed"
+	assert_absent "$HMD_MARK_NFT"
+	assert_absent "$HMD_HAIRPIN_NFT"
+	# Foreign wg3 with its peer, the user's zone and WAN all survive.
+	assert_eq synthetic-user-key "$(uci get network.wg3.private_key)"
+	assert_eq 1 "$(count_peers wireguard_wg3)" "foreign peer removed"
+	assert_eq lan "$(uci get firewall.user_lan.name)"
+	assert_contains "$MOCK_INTERFACES" 'down wanp1'
+	assert_contains "$MOCK_INTERFACES" 'down wanp2'
+	assert_not_contains "$MOCK_INTERFACES" 'wg3'
+	assert_contains "$MOCK_UCI_WRITES" 'commit firewall'
+	assert_ops 2 'network reload'
+	assert_no_wan_changes
+	reset_observations
+	hmd_pkg_cleanup || fail "idempotent removal"
+	assert_lines 0 "$MOCK_UCI_WRITES"
+	assert_ops 0 'network reload'
+	assert_ops 0 'firewall reload'
+}
+
+# Detached (grandchild) loop, so a killed one is reaped and kill -0 is exact.
+spawn_loop() {
+	( command sh -c 'while :; do command sleep 1; done' "$1" </dev/null >/dev/null 2>&1 &
+	  echo $! > "$TEST_CASE_ROOT/spawned.pid" )
+	cat "$TEST_CASE_ROOT/spawned.pid"
+}
+
+# Poll (bounded) until the process is gone; never block on a survivor.
+gone_within() {
+	local n=0
+	while kill -0 "$1" 2>/dev/null; do
+		[ "$n" -lt "$2" ] || return 1
+		command sleep 1; n=$((n + 1))
+	done
+}
+
+case_dial_all_worker() {
+	local old other
+	mock_put hinet_multidial.main.boot_delay 7
+	mock_put hinet_multidial.main.dial_delay 2
+	_stagger_worker() { printf 'worker %s %s\n' "$1" "$2" >> "$MOCK_OPS"; }
+	dial_all || fail "manual dial_all"
+	wait
+	assert_ops 1 'worker 0 2'
+	dial_all boot || fail "boot dial_all"
+	wait
+	assert_ops 1 'worker 7 2'
+	# A running worker (its cmdline names hinet-multidial) is replaced, not doubled.
+	old="$(spawn_loop hinet-multidial-fake-worker)"
+	printf '%s\n' "$old" > "$PIDFILE"
+	command sleep 1
+	if ! grep -q hinet-multidial "/proc/$old/cmdline" 2>/dev/null; then
+		kill "$old"
+		printf '    (no /proc cmdline here; worker replacement not exercised)\n' >&2
+		return 0
+	fi
+	dial_all || { kill "$old"; fail "replacing dial_all"; }
+	wait
+	gone_within "$old" 5 || { kill "$old"; fail "old worker still running"; }
+	# A reused PID that is not ours must never be signalled.
+	other="$(spawn_loop unrelated-process)"
+	printf '%s\n' "$other" > "$PIDFILE"
+	command sleep 1
+	stop_all || { kill "$other"; fail "stop_all with stale PID file"; }
+	kill -0 "$other" 2>/dev/null || fail "stop_all killed an unrelated process"
+	kill "$other"
+	assert_absent "$PIDFILE"
+}
+
+CASES='disabled_empty one_slot six_ports_sorted invalid_ports ownership_and_count lan_changes_noop runtime_missing gate_and_down empty_clears_previous defer_apply reload_failure foreign_file rule_install rule_conflict upgrade_remove cleanup_reload_failure init_hotplug hotplug_filters dial_never_wan lan_validation port_base_abort lock_and_trap gate_closes_during_sync defaults_idempotence uci_batch_mock_strict reconcile_password_quoting reconcile_wg_ownership claim_legacy pkg_cleanup dial_all_worker'
 PASSED=0 FAILED=0
 printf 'LAN/WireGuard isolated shell regression tests\n'
 if [ "$TEST_REAL_FLOCK" = 1 ]; then

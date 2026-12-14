@@ -1,0 +1,2 @@
+# OpenWrt shell scripts, UCI config and po files must ship with LF endings.
+* text=auto eol=lf
